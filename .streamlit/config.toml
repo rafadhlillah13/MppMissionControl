@@ -1,0 +1,23 @@
+# Tema mengikuti artifact: terang atau gelap otomatis sesuai pengaturan sistem/browser.
+[theme.light]
+primaryColor = "#a8741a"
+backgroundColor = "#f3f4f1"
+secondaryBackgroundColor = "#eceee9"
+textColor = "#1d2321"
+borderColor = "#d6d9d2"
+
+[theme.dark]
+primaryColor = "#d9a441"
+backgroundColor = "#141816"
+secondaryBackgroundColor = "#232a28"
+textColor = "#e7ebe8"
+borderColor = "#33403c"
+
+[client]
+toolbarMode = "minimal"
+
+[server]
+maxUploadSize = 100
+
+[browser]
+gatherUsageStats = false

@@ -1,0 +1,7 @@
+streamlit>=1.46
+pandas>=2.0
+openpyxl>=3.1
+# opsional: baca dokumen usulan (.docx / .pdf) dan analisis AI di tab Usulan
+python-docx
+pypdf
+anthropic
