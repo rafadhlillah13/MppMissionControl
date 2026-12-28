@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import html as html_lib
 import io
@@ -1907,8 +1908,14 @@ def make_resign(M: Model, f: dict, by=None):
 # 4. UI: TEMA, SESI, KOMPONEN, GRAFIK SVG
 # ============================================================================
 PAGES = ["Ringkasan", "Analisis", "Analitik", "Update MPP", "Register MPP", "Additional",
-         "Struktur vs MPP", "Summary MPP", "Excel ke Draw.io", "Pergerakan", "Kualitas Data", "Ekspor", "Diskusi"]
-MAINT_PAGES = {"Struktur vs MPP"}  # halaman yang butuh data di luar Excel MPP
+         "Struktur vs MPP", "Orchart to Excel", "Excel to Orchart", "Pergerakan", "Kualitas Data", "Ekspor", "Diskusi"]
+NAV_GROUPS = {"Dashboard": ["Ringkasan", "Analisis", "Analitik"],
+              "Data MPP": ["Update MPP", "Register MPP", "Additional", "Pergerakan", "Kualitas Data"],
+              "Struktur Organisasi": ["Struktur vs MPP", "Orchart to Excel", "Excel to Orchart"],
+              "Lainnya": ["Ekspor", "Diskusi"]}
+NAV_ICONS = {"Dashboard": ":material/dashboard:", "Data MPP": ":material/table_view:",
+             "Struktur Organisasi": ":material/account_tree:", "Lainnya": ":material/more_horiz:"}
+MAINT_PAGES = set()  # halaman yang butuh data di luar Excel MPP
 
 # Tema mengikuti artifact asli: palet terang dan gelap (otomatis mengikuti pengaturan OS),
 # font Archivo (judul) dan IBM Plex (isi, angka).
@@ -1941,15 +1948,15 @@ h1,h2,h3,h4{font-family:var(--f-display)!important;color:var(--fg)}
 .hero-logo{height:52px;max-width:200px;width:auto;object-fit:contain;display:block;margin:0 0 14px}
 @media (prefers-color-scheme: dark){.brand-logo,.hero-logo{background:#fff;padding:3px 7px;border-radius:6px}}
 /* navigasi tab */
-.st-key-navwrap [role="radiogroup"]{gap:2px;flex-wrap:wrap;justify-content:flex-end}
-.st-key-navwrap [data-testid="stRadioOption"]{margin:0!important;padding:6px 11px;border-radius:var(--r);cursor:pointer;background:transparent}
-.st-key-navwrap [data-testid="stRadioOption"]>div>div:first-child{display:none!important}
-.st-key-navwrap [data-testid="stRadioOption"] p{font-family:var(--f-display);font-weight:600;font-size:13px;color:var(--muted);margin:0;white-space:nowrap}
-.st-key-navwrap [data-testid="stRadioOption"]:hover{background:var(--sunk)}
-.st-key-navwrap [data-testid="stRadioOption"]:hover p{color:var(--fg)}
-.st-key-navwrap [data-testid="stRadioOption"][data-selected="true"]{background:var(--accent)}
-.st-key-navwrap [data-testid="stRadioOption"][data-selected="true"] p{color:var(--accent-ink)}
-/* pencarian */
+.st-key-navgroups{gap:4px;border-top:1px solid var(--line);padding-top:8px;flex-wrap:wrap}
+.st-key-navpages{gap:2px;flex-wrap:wrap;background:var(--sunk);border-radius:var(--r);padding:4px}
+.st-key-navgroups button,.st-key-navpages button{min-height:0!important;border:0!important;border-radius:var(--r)!important;padding:6px 14px!important;box-shadow:none!important}
+.st-key-navgroups button p,.st-key-navpages button p{font-family:var(--f-display);font-weight:600;font-size:13px;white-space:nowrap;margin:0}
+.st-key-navgroups button[data-testid="stBaseButton-tertiary"],.st-key-navpages button[data-testid="stBaseButton-tertiary"]{background:transparent!important;color:var(--muted)!important}
+.st-key-navgroups button[data-testid="stBaseButton-tertiary"]:hover{background:var(--sunk)!important;color:var(--fg)!important}
+.st-key-navpages button[data-testid="stBaseButton-tertiary"]:hover{background:var(--surface)!important;color:var(--fg)!important}
+.st-key-navgroups button[data-testid="stBaseButton-primary"]{background:var(--accent-soft)!important;color:var(--fg)!important}
+.st-key-navgroups button[data-testid="stBaseButton-primary"] p{color:var(--fg)!important}
 .st-key-gs [data-testid="stForm"]{border:1px solid var(--line);background:var(--sunk);border-radius:999px;padding:2px 3px 2px 14px}
 .st-key-gs input{background:transparent!important;border:0!important;box-shadow:none!important;padding:6px 4px;font-size:14px}
 .st-key-gs [data-baseweb="input"],.st-key-gs [data-baseweb="base-input"]{background:transparent!important;border:0!important}
@@ -3385,6 +3392,130 @@ def str_x_rows(M):
     return out
 
 
+def _clean_name(x):
+    return norm(re.sub(r"\(.*?\)|\[.*?\]", "", str(x)))
+
+
+def _pos_key(x):
+    short = {"sr": "senior", "jr": "junior", "spv": "supervisor", "supt": "superintendent", "mgr": "manager",
+             "eng": "engineer", "dev": "development", "gm": "generalmanager", "ops": "operation"}
+    words = re.findall(r"[a-z0-9]+", re.sub(r"\(.*?\)|\[.*?\]", "", str(x).lower()))
+    return "".join(short.get(w, w) for w in words if w != "and")
+
+
+def _same(a, b, limit):
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= limit
+
+
+def check_excel_vs_struktur(M, boxes, month, levels, by_dir=False):
+    """Cocokkan kursi Active di Excel dengan kotak struktur: nama dulu, lalu kursi kosong berdasarkan jabatan."""
+    i = M.mi(month)
+    excel = []
+    for r in M.cur:
+        level = _xl_level(M, r)
+        if r.f[i] != "1" or _is_freeze(M, r) or level is None or SUM_LEVELS[level] not in levels or M.status_of(r) == "outsource":
+            continue
+        name = M.g(r, "Incumbent Name")
+        vac = M.status_of(r) in ("vacant", "kosong") or not name or name.lower().startswith("vac")
+        excel.append({"id": M.g(r, "MPP Id"), "name": "" if vac else name, "key": "" if vac else _clean_name(name),
+                      "pos": M.g(r, "Position"), "pk": _pos_key(M.g(r, "Position")), "dir": M.g(r, "Directorate"),
+                      "level": SUM_LEVELS[level]})
+    chart = []
+    for b in boxes:
+        vac = bool(re.match(r"(?i)\s*(vacant|kosong|tbc|to be confirmed)", b["label"]))
+        chart.append({"name": "" if vac else b["label"], "key": "" if vac else _clean_name(b["label"]), "pos": b["pos"],
+                      "pk": _pos_key(b["pos"]), "dir": b["dir"], "level": b["level"], "page": b["page"]})
+    free, pairs = set(range(len(chart))), {}
+
+    def match(test):
+        for n, e in enumerate(excel):
+            if n in pairs:
+                continue
+            found = [k for k in free if test(e, chart[k])]
+            if found:
+                k = max(found, key=lambda k: (chart[k]["pk"] == e["pk"], chart[k]["level"] == e["level"], chart[k]["dir"] == e["dir"]))
+                pairs[n] = k
+                free.discard(k)
+
+    match(lambda e, c: e["key"] and e["key"] == c["key"])
+    match(lambda e, c: e["key"] and c["key"] and _same(e["key"], c["key"], 0.88))
+    match(lambda e, c: not e["key"] and not c["key"] and e["level"] == c["level"] and e["pk"] == c["pk"] and e["dir"] == c["dir"])
+    match(lambda e, c: not e["key"] and not c["key"] and _same(e["pk"], c["pk"], 0.85) and (e["dir"] == c["dir"] or e["level"] == c["level"]))
+    match(lambda e, c: bool(e["key"]) != bool(c["key"]) and e["pk"] == c["pk"] and e["level"] == c["level"] and e["dir"] == c["dir"])
+
+    rows = []
+
+    def add(kind, e, c):
+        src = e or c
+        rows.append({"Temuan": kind, "Direktorat": src["dir"], "MPP Id": e["id"] if e else "",
+                     "Nama Excel": (e["name"] or "Vacant") if e else "-", "Nama Struktur": (c["name"] or "Vacant") if c else "-",
+                     "Jabatan Excel": e["pos"] if e else "-", "Jabatan Struktur": c["pos"] if c else "-",
+                     "Level Excel": e["level"] if e else "-", "Level Struktur": c["level"] if c else "-",
+                     "Halaman": c["page"] if c else "-"})
+
+    for n, e in enumerate(excel):
+        if n not in pairs:
+            add("Ada di Excel, tidak ada di struktur", e, None)
+            continue
+        c = chart[pairs[n]]
+        issues = []
+        if bool(e["key"]) != bool(c["key"]):
+            issues.append("Status isi / vacant beda")
+        elif e["key"] != c["key"]:
+            issues.append("Ejaan nama beda")
+        if not _same(e["pk"], c["pk"], 0.85):
+            issues.append("Jabatan beda")
+        if e["level"] != c["level"]:
+            issues.append("Level beda")
+        if by_dir and c["dir"] and e["dir"] != c["dir"]:
+            issues.append("Direktorat beda")
+        add(" + ".join(issues) or "Cocok", e, c)
+    for k in sorted(free):
+        add("Ada di struktur, tidak ada di Excel", None, chart[k])
+    return rows, excel, chart
+
+
+def checker_panel(M, dsel):
+    boxes = st.session_state["dio_parsed"]["boxes"]
+    levels = summary_cfg(read_summary_drawio(st.session_state["dio_bytes"]))["levels"]
+    with panel():
+        panel_head("Checker: Data Excel vs Organization Chart", "Kursi Active di Excel dibandingkan dengan kotak pada Orchart yang diunggah.")
+        ref = M.ref if M.ref in M.months else M.months[0]
+        month = st.selectbox("Bulan MPP", M.months, index=M.months.index(ref), format_func=month_name, key="chk_month")
+        by_dir = st.checkbox("Bandingkan juga direktorat (perkiraan dari halaman / judul bagan)", key="chk_dir")
+        rows, excel, chart = check_excel_vs_struktur(M, boxes, month, levels, by_dir)
+        if dsel != "(semua)":
+            rows = [r for r in rows if r["Direktorat"] == dsel]
+            excel, chart = [x for x in excel if x["dir"] == dsel], [x for x in chart if x["dir"] == dsel]
+        ok = sum(r["Temuan"] == "Cocok" for r in rows)
+        show_html(kpis_html([kpi_html("Kursi Excel", str(len(excel))), kpi_html("Kotak struktur", str(len(chart))),
+                             kpi_html("Cocok", str(ok)), kpi_html("Perlu dicek", str(len(rows) - ok), cls="lead")]))
+        comp = []
+        for lv in [l for l in SUM_LEVELS if l in levels]:
+            a, b = sum(x["level"] == lv for x in excel), sum(x["level"] == lv for x in chart)
+            comp.append({"Level": lv, "Excel": a, "Excel vacant": sum(x["level"] == lv and not x["key"] for x in excel),
+                         "Struktur": b, "Struktur vacant": sum(x["level"] == lv and not x["key"] for x in chart), "Selisih": b - a})
+        comp.append({"Level": "Total", **{k: sum(c[k] for c in comp) for k in comp[0] if k != "Level"}} if comp else {})
+        show_summary_table(pd.DataFrame(comp))
+        kinds = sorted({r["Temuan"] for r in rows})
+        pick = st.multiselect("Jenis temuan", kinds, default=[k for k in kinds if k != "Cocok"], key=f"chk_kind_{dsel}_{month}")
+        view = pd.DataFrame([r for r in rows if r["Temuan"] in pick])
+        if len(view):
+            st.dataframe(view, hide_index=True, width="stretch")
+        elif len(rows) == ok:
+            st.success("Excel dan struktur sinkron, tidak ada temuan.")
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+            pd.DataFrame(comp).to_excel(xw, sheet_name="Per Level", index=False)
+            pd.DataFrame(rows).to_excel(xw, sheet_name="Temuan", index=False)
+            for ws in xw.book.worksheets:
+                for row in ws.iter_rows():
+                    for cell in row:
+                        if isinstance(cell.value, str):
+                            cell.data_type = "s"
+        st.download_button("Unduh hasil cek (Excel)", buf.getvalue(), f"Checker_{month}.xlsx", key="chk_dl")
+
+
 def page_struktur(M, by=None):
     if not M.str:
         maint_card("Struktur vs MPP",
@@ -3403,15 +3534,7 @@ def page_struktur(M, by=None):
             show_html(f'<p class="sub">Sumber: {esc(S["source"])}. MPP Id hasil pemetaan otomatis adalah usulan; gunakan Ganti MPP Id bila kurang tepat.</p>')
         dsel = c2.selectbox("Direktorat", ["(semua)"] + dl, key="str_dir")
         show_html(str_strip_html(M))
-    pages = read_summary_drawio(st.session_state["dio_bytes"])
-    cfg = summary_cfg(pages)
-    detail, _ = summary_detail(pages, cfg)
-    if dsel != "(semua)":
-        ids = {(b["page"], b["pos"], b["label"]) for b in st.session_state["dio_parsed"]["boxes"] if b["dir"] == dsel}
-        detail = [d for d in detail if (d["Halaman"], d["Posisi"], d["Nama / Isi"]) in ids]
-    with panel():
-        panel_head("Rekap per level", "Sumber dan aturan hitung sama dengan menu Summary MPP.")
-        show_summary_table(summary_table(detail, cfg["levels"]))
+    checker_panel(M, dsel)
     str_summary_panel(M, dsel)
     items = [i for i in S["items"] if dsel == "(semua)" or i["dir"] == dsel]
     cnt = lambda k: sum(1 for i in items if i["kind"] == k)
@@ -4328,7 +4451,7 @@ def do_search():
     st.session_state.update(reg_q=st.session_state.get("gq", "").strip(), reg_kat="aktif", reg_dir="(semua)", reg_st="(semua)", reg_act="(semua)", nav="Register MPP")
 
 
-# --- Summary MPP dari draw.io -------------------------------------------------
+# --- Orchart to Excel dari draw.io -------------------------------------------------
 SUM_LEVELS = ["President Director (6)", "Director (5C)", "Deputy Director (5B)", "General Manager (5A)", "Manager (4A – 4C)", "Superintendent (3C)",
               "Coordinator (3C)", "Supervisor (3B)", "Senior Officer (3A)", "Staff (2A – 2C)", "Non-Staff (1A – 1C)"]
 SUM_NOLEVEL = "(di luar baris level)"
@@ -4477,7 +4600,7 @@ def _sum_column(seat, cat, cj_to, offer_to):
 
 
 def summary_cfg(pages):
-    """Pengaturan hitung yang dipakai bersama oleh Summary MPP dan Struktur vs MPP."""
+    """Pengaturan hitung yang dipakai bersama oleh Orchart to Excel dan Struktur vs MPP."""
     cfg = st.session_state.get("sum_cfg") or {}
     default = ([p for p in pages if "(dari excel)" in p.lower()]
                or [p for p in pages if "mpp 783" in p.lower() and "(by level)" in p.lower() and pages[p]["bands"]]
@@ -4523,13 +4646,13 @@ def show_summary_table(df):
 
 
 def parse_struktur(data, filename, dirs, color_map=None):
-    """Kotak untuk Struktur vs MPP = persis kotak yang dihitung Summary MPP.
+    """Kotak untuk Struktur vs MPP = persis kotak yang dihitung Orchart to Excel.
     Direktorat dan garis atasan diambil dari parse_drawio lewat id sel."""
     pages = read_summary_drawio(data)
     cfg = summary_cfg(pages)
     detail, _ = summary_detail(pages, cfg)
     if not detail:
-        raise LoadError("Tidak ada kotak yang dihitung. Periksa pilihan halaman dan level di menu Summary MPP.")
+        raise LoadError("Tidak ada kotak yang dihitung. Periksa pilihan halaman dan level di menu Orchart to Excel.")
     P = parse_drawio(data, filename, dirs, cfg["pages"], color_map)
     old = {(b["page"], b["_cell"]): b for b in P["boxes"]}
     units = [{**u, "seats": []} for u in P["units"]]
@@ -4537,7 +4660,9 @@ def parse_struktur(data, filename, dirs, color_map=None):
     for d in detail:
         o = old.get((d["Halaman"], d["id"]))
         head = norm(re.split(r" \((?:dari Excel|MPP|add|by)", d["Halaman"])[0])
-        direktorat = (o and o["dir"]) or next((x for x in dirs if norm(x) == head), None) or next((x for x in dirs if head and (head in norm(x) or norm(x) in head)), "")
+        own = d["Halaman"].split(" (dari Excel)")[0] if "(dari Excel)" in d["Halaman"] else ""
+        acronym = next((x for x in dirs if head == "".join(w[0] for w in re.findall(r"[A-Za-z]+", x.split(" (")[0])).lower()), "")
+        direktorat = own or acronym or (o and o["dir"]) or next((x for x in dirs if norm(x) == head), None) or next((x for x in dirs if head and (head in norm(x) or norm(x) in head)), "")
         text = d["Nama / Isi"]
         if re.search(r"to be confirmed|\btbc\b", text, re.I):
             status = "To be confirmed"
@@ -4550,14 +4675,14 @@ def parse_struktur(data, filename, dirs, color_map=None):
         unit = o["unit"] if o else None
         if unit is not None:
             units[unit]["seats"].append(len(boxes))
-        boxes.append({"pos": d["Posisi"], "label": text, "fill": d["fill"], "dir": direktorat, "page": d["Halaman"],
+        boxes.append({"level": d["Level"], "kolom": d["Kolom"], "pos": d["Posisi"], "label": text, "fill": d["fill"], "dir": direktorat, "page": d["Halaman"],
                       "unit": unit, "status": status})
     used = cfg["pages"]
     return {**P, "boxes": boxes, "units": units, "used": used, "source": f"{filename} · {', '.join(used)}"}
 
 
 def page_summary():
-    st.subheader("Summary MPP dari draw.io")
+    st.subheader("Orchart to Excel")
     data = st.session_state.get("dio_bytes")
     if not data:
         up = st.file_uploader("Unggah file .drawio / .xml", type=["drawio", "xml"], key="sum_up")
@@ -4633,7 +4758,7 @@ def page_summary():
     st.download_button("Unduh Excel", buf.getvalue(), "Summary_MPP.xlsx", key="sum_dl")
 
 
-# --- Excel MPP -> draw.io (kebalikan dari Summary MPP) ------------------------
+# --- Excel MPP -> draw.io (kebalikan dari Orchart to Excel) ------------------------
 XL_KINDS = {"1": "Active (angka 1)", "S": "Labour Supply (LS)", "J": "Confirmed Join (CJ)", "M": "Onboarded (OB)",
             "O": "Move to Outsource (OS)", "0": "Freeze (0)"}
 _GRADE_LEVEL = {"6": 0, "5C": 1, "5B": 2, "5A": 3, "3B": 7, "3A": 8}
@@ -4652,7 +4777,11 @@ def _xl_level(M, r):
     return next((i for i, lv in enumerate(SUM_LEVELS) if lv.split(" (")[0].lower().replace("-", " ") == name), None)
 
 
-def excel_to_drawio(M, month, kinds, dirs):
+def _is_freeze(M, r):
+    return "freeze" in (M.g(r, "Incumbent Name") + " " + M.g(r, "Incumbent ID")).lower()
+
+
+def excel_to_drawio(M, month, kinds, dirs, sec=("TPR",), budget=False):
     """Satu halaman per direktorat. Kotak jabatan biru + kotak nama per kursi, diletakkan di baris level.
     Data MPP tidak punya kolom atasan: garis disusun dari Section > Department > Division > Sub-Directorate."""
     i = M.mi(month)
@@ -4668,7 +4797,7 @@ def excel_to_drawio(M, month, kinds, dirs):
             skipped += 1
             continue
         stat, name, fill, red = M.status_of(r), M.g(r, "Incumbent Name") or "Vacant", "#FFFFFF", False
-        if code == "0":
+        if code == "0" or _is_freeze(M, r):
             fill, name = "#666666", "Freeze"
         elif code == "S":
             fill, name = "#FFFF00", "Labor Supply"
@@ -4676,8 +4805,12 @@ def excel_to_drawio(M, month, kinds, dirs):
             fill, name = "#FFFF00", "Outsourcing"
         elif stat in ("vacant", "kosong") or name.lower().startswith("vac"):
             fill, name, red = "#FFFF00" if first_year(r) <= 2026 else "#FFCCCC", "Vacant", True
-        elif code == "J":
+        elif code == "J" or (M.g(r, "Last Status") if "Last Status" in M.C else "").lower() == "confirmed join":
             fill = "#F2CFEE"
+        elif sec and M.g(r, "Incumbent ID").upper().startswith(tuple(sec)):
+            fill = "#E8E8E8"
+        elif budget and "Project Based?" in M.C and M.g(r, "Project Based?").upper() == "Y":
+            fill = "#A0522D"
         key = tuple(M.g(r, c) if c in M.C else "" for c in org)
         data.setdefault(d, {}).setdefault(key, {}).setdefault((level, re.sub(r"(?i)\(LS\)", "[LS]", M.g(r, "Position")) or "(tanpa jabatan)"), []).append((name, fill, red))
     if not data:
@@ -4702,49 +4835,117 @@ def excel_to_drawio(M, month, kinds, dirs):
             return cid
 
         # pecah tumpukan panjang (maks. 10 nama) agar baris level tidak terlalu tinggi
-        units, col = [], 0
+        units = []
         for key in sorted(groups):
-            used = {}
             for level, pos in sorted(groups[key]):
                 seats = sorted(groups[key][(level, pos)], key=lambda x: (x[0] == "Vacant", x[0]))
                 for k in range(0, len(seats), 10):
-                    n = used.get(level, 0)
-                    used[level] = n + 1
-                    units.append({"key": key, "level": level, "pos": pos, "seats": seats[k:k + 10], "col": col + n})
-            col += max(used.values())
-        heights = [max([44 + 24 * len(u["seats"]) for u in units if u["level"] == lv] + [70]) + 50 for lv in range(len(SUM_LEVELS))]
-        tops = [sum(heights[:lv]) for lv in range(len(SUM_LEVELS))]
-
-        box(f"Organization Structure {d} - {month_name(month)}", 240, -360, 500, 50, "#FFFFFF", "fontSize=18;fontStyle=1;")
-        for n, (label, fill) in enumerate([("Secondment / External Employees", "#E8E8E8"), ("Confirmed Join", "#F2CFEE"),
-                                           ("Offering", "#F2AA84"), ("Vacant Positions for 2026", "#FFFF00"),
-                                           ("Vacant Positions for 2027", "#FFCCCC"),
-                                           ("Vacant not recorded in MPP (Reforecast)", "#D5EFC2"),
-                                           ("Budget Project Team", "#A0522D"), ("Freeze Position", "#666666")]):
-            box(label, 0, -290 + 26 * n, 260, 26, fill, "align=left;")
-        for lv, label in enumerate(SUM_LEVELS):
-            box(label, 0, tops[lv], 170, heights[lv], "#F2F2F2" if lv % 2 else "#E7F4FA", "fontStyle=1;")
-
-        for u in units:
-            x, y = 320 + 220 * u["col"], tops[u["level"]] + 25
-            u["id"] = box(u["pos"], x, y, 190, 44, "#C0E6F5", "fontStyle=1;")
-            for n, (name, fill, red) in enumerate(u["seats"]):
-                box(name, x, y + 44 + 24 * n, 190, 24, fill,
-                    "fontColor=#FF0000;" if red else "fontColor=#FFFFFF;" if fill == "#666666" else "")
-
+                    units.append({"key": key, "level": level, "pos": pos, "seats": seats[k:k + 10], "kids": [], "parent": None})
         for u in units:
             above = [p for p in units if p["level"] < u["level"]]
             for depth in (4, 3, 2, 1, 0):
                 near = [p for p in above if p["key"][:depth] == u["key"][:depth]]
                 if near:
-                    parent = max(near, key=lambda p: (p["level"], -abs(p["col"] - u["col"])))
-                    count[0] += 1
-                    e = ET.SubElement(xml, "mxCell", id=f"c{len(root)}-{count[0]}", edge="1", parent="1",
-                                      source=parent["id"], target=u["id"],
-                                      style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=none;exitX=0.5;exitY=1;entryX=0.5;entryY=0;")
-                    ET.SubElement(e, "mxGeometry", relative="1", attrib={"as": "geometry"})
+                    u["parent"] = max(near, key=lambda p: p["level"])
+                    u["parent"]["kids"].append(u)
                     break
+
+        # tiap cabang punya rentang kolom sendiri, atasan di tengah: kolom di atas setiap bawahan selalu kosong
+        def place(u, start):
+            width = 0
+            for k in u["kids"]:
+                width += place(k, start + width)
+            u["col"] = start + (max(width, 1) - 1) / 2
+            return max(width, 1)
+
+        col = 0
+        for u in units:
+            if u["parent"] is None:
+                col += place(u, col)
+
+        lines = lambda text: max(1, -(-len(text) // 28))
+        for u in units:
+            u["th"] = 16 * lines(u["pos"]) + 14
+            u["nh"] = [15 * lines(n) + 9 for n, _, _ in u["seats"]]
+            u["x"] = 320 + 215 * u["col"]
+        tall = [max([u["th"] + sum(u["nh"]) for u in units if u["level"] == lv], default=0) for lv in range(len(SUM_LEVELS))]
+        heights = [h + 56 if h else 50 for h in tall]
+        tops = [sum(heights[:lv]) for lv in range(len(SUM_LEVELS))]
+
+        box(f"Organization Structure {d} - {month_name(month)}", 320, -360, 600, 50, "#FFFFFF", "fontSize=18;fontStyle=1;")
+        for n, (label, fill) in enumerate([("Secondment / External Employees", "#E8E8E8"), ("Confirmed Join", "#F2CFEE"),
+                                           ("Offering", "#F2AA84"), ("Vacant Positions for 2026", "#FFFF00"),
+                                           ("Vacant Positions for 2027", "#FFCCCC"),
+                                           ("Vacant not recorded in MPP (Reforecast)", "#D5EFC2"),
+                                           ("Budget Project Team", "#A0522D"), ("Freeze Position", "#666666")]):
+            box(label, 0, -290 + 26 * n, 260, 26, fill, "align=left;" + ("fontColor=#FFFFFF;" if fill in ("#A0522D", "#666666") else ""))
+        for lv, label in enumerate(SUM_LEVELS):
+            box(label, 0, tops[lv], 200, heights[lv], "#F2F2F2" if lv % 2 else "#E7F4FA", "fontStyle=1;")
+
+        for u in units:
+            u["y"] = y = tops[u["level"]] + 20
+            u["id"] = box(u["pos"], u["x"], y, 190, u["th"], "#C0E6F5", "fontStyle=1;fontSize=11;")
+            y += u["th"]
+            for (name, fill, red), h in zip(u["seats"], u["nh"]):
+                u["last"] = box(name, u["x"], y, 190, h, fill, "fontSize=11;" +
+                    ("fontColor=#FF0000;" if red else "fontColor=#FFFFFF;" if fill in ("#666666", "#A0522D") else ""))
+                y += h
+            u["bottom"] = y
+
+        for u in units:
+            p = u["parent"]
+            if not p:
+                continue
+            count[0] += 1
+            e = ET.SubElement(xml, "mxCell", id=f"c{len(root)}-{count[0]}", edge="1", parent="1", source=p["last"], target=u["id"],
+                              style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=none;strokeColor=#333333;"
+                                    "exitX=0.5;exitY=1;exitPerimeter=0;entryX=0.5;entryY=0;entryPerimeter=0;")
+            geo = ET.SubElement(e, "mxGeometry", relative="1", attrib={"as": "geometry"})
+            pts = ET.SubElement(geo, "Array", attrib={"as": "points"})
+            bus = tops[p["level"]] + heights[p["level"]] - 14  # satu jalur mendatar di bawah baris atasan
+            for px in (p["x"] + 95, u["x"] + 95):
+                ET.SubElement(pts, "mxPoint", x=str(px), y=str(bus))
+    _add_summary_tables(root, month)
     return ET.tostring(root, encoding="utf-8"), skipped
+
+
+def _add_summary_tables(root, month):
+    """Tabel "Man Power" di bawah tiap halaman + satu halaman rekap. Angkanya dari pembaca Orchart to Excel;
+    semua kotak di bawah judul "Man Power" otomatis tidak ikut dihitung saat file dibaca lagi."""
+    pages = read_summary_drawio(ET.tostring(root, encoding="utf-8"))
+    levels = SUM_LEVELS[1:]
+    detail, _ = summary_detail(pages, {"pages": list(pages), "levels": levels, "cj": "Existing", "of": "Vacant",
+                                       "ls": False, "os": False, "colors": {}})
+
+    def draw(xml, prefix, title, df, x0, y0):
+        def box(n, text, x, y, w, fill, extra=""):
+            c = ET.SubElement(xml, "mxCell", id=f"{prefix}-{n}", value=html_lib.escape(str(text), quote=False), vertex="1",
+                              parent="1", style=f"rounded=0;html=1;whiteSpace=wrap;fillColor={fill};strokeColor=#808080;{extra}")
+            ET.SubElement(c, "mxGeometry", x=str(x), y=str(y), width=str(w), height="26", attrib={"as": "geometry"})
+        box("t", "Man Power", x0, y0, 640, "none", "strokeColor=none;align=left;fontSize=16;fontStyle=1;")
+        box("s", title, x0, y0 + 26, 640, "none", "strokeColor=none;align=left;")
+        rows = [list(df.columns)] + df.values.tolist()
+        for i, row in enumerate(rows):
+            bold = i == 0 or i == len(rows) - 1
+            x = x0
+            for j, value in enumerate(row):
+                w = 220 if j == 0 else 120
+                box(f"{i}-{j}", value, x, y0 + 60 + 26 * i, w, "#C0E6F5" if i == 0 else "#F2F2F2" if bold else "#FFFFFF",
+                    ("fontStyle=1;" if bold else "") + ("align=left;spacingLeft=6;" if j == 0 else ""))
+                x += w
+
+    for k, diagram in enumerate(root.findall("diagram")):
+        name = diagram.get("name")
+        xml = diagram.find("mxGraphModel/root")
+        bottom = max(float(g.get("y", 0)) + float(g.get("height", 0)) for g in xml.iter("mxGeometry"))
+        df = summary_table([d for d in detail if d["Halaman"] == name], levels)
+        draw(xml, f"mp{k}", f"{name.split(' (dari Excel)')[0]} - {month_name(month)}", df, 0, int(bottom) + 60)
+    first = ET.Element("diagram", name="Summary", id="summary")
+    xml = ET.SubElement(ET.SubElement(first, "mxGraphModel", grid="1", page="0"), "root")
+    ET.SubElement(xml, "mxCell", id="0")
+    ET.SubElement(xml, "mxCell", id="1", parent="0")
+    draw(xml, "all", f"Semua direktorat yang digambar - {month_name(month)}", summary_table(detail, levels), 0, 0)
+    root.insert(0, first)
 
 
 def use_as_structure(data, name):
@@ -4754,32 +4955,40 @@ def use_as_structure(data, name):
 
 
 def page_excel_drawio(M):
-    st.subheader("Excel MPP → Draw.io")
-    st.caption("Membuat struktur organisasi draw.io dari Data MPP yang sedang dibuka, satu halaman per direktorat.")
+    st.subheader("Excel to Orchart")
+    st.caption("Membuat Orchart (file .drawio) dari Data MPP yang sedang dibuka, satu halaman per direktorat.")
     a, b = st.columns([1, 2])
     ref = M.ref if M.ref in M.months else M.months[0]
     month = a.selectbox("Bulan MPP", M.months, index=M.months.index(ref), format_func=month_name, key="xd_month")
     kinds = b.multiselect("Kursi yang digambar", list(XL_KINDS), default=["1", "S"], format_func=XL_KINDS.get, key="xd_kinds")
     dirs = st.multiselect("Direktorat", M.dirs(), default=M.dirs(), key="xd_dirs")
+    with st.expander("Aturan warna"):
+        st.caption("Vacant kuning (2026) atau merah muda (2027) menurut bulan aktif pertama. Confirmed Join dari kode CJ atau "
+                   "Last Status. Freeze dari tulisan FREEZE. Offering dan Reforecast tidak ada penandanya di Excel.")
+        sec = [x.strip().upper() for x in st.text_input("Awalan Incumbent ID untuk Secondment / External", "TPR",
+                                                        key="xd_sec").split(",") if x.strip()]
+        budget = st.checkbox("Warnai Project Based = Y sebagai Budget Project Team", key="xd_budget")
     try:
-        data, skipped = excel_to_drawio(M, month, kinds, dirs)
+        data, skipped = excel_to_drawio(M, month, kinds, dirs, sec, budget)
     except LoadError as ex:
         st.warning(str(ex))
         return
+    st.caption("File Orchart berisi halaman Summary (rekap semua) dan tabel Man Power di bawah tiap direktorat.")
     st.info("Data MPP tidak berisi kolom atasan, jadi garis pelaporan adalah perkiraan dari Section, Department, Division, "
-            "dan Sub-Directorate. Nama merah (rekomendasi user) juga tidak ada di Excel. Periksa keduanya di draw.io.")
+            "dan Sub-Directorate. Nama merah (rekomendasi user) juga tidak ada di Excel. Periksa keduanya di file Orchart.")
     if skipped:
         st.warning(f"{skipped} baris tidak digambar karena Grade dan Category 2 kosong atau tidak dikenal.")
-    pages = read_summary_drawio(data)  # dibaca balik dengan pembaca Summary MPP
-    detail, out = summary_detail(pages, {"pages": list(pages), "levels": SUM_LEVELS, "cj": "Existing", "of": "Vacant",
+    pages = read_summary_drawio(data)  # dibaca balik dengan pembaca Orchart to Excel
+    pages = {p: v for p, v in pages.items() if v["seats"]}
+    detail, out = summary_detail(pages, {"pages": list(pages), "levels": SUM_LEVELS[1:], "cj": "Existing", "of": "Vacant",
                                          "ls": False, "os": False, "colors": {}})
-    show_summary_table(summary_table(detail, SUM_LEVELS))
+    show_summary_table(summary_table(detail, SUM_LEVELS[1:]))
     if out:
         st.caption("Digambar tetapi tidak dihitung: " + " · ".join(f"{k} {v}" for k, v in out.items()))
     name = f"Struktur_MPP_{month}.drawio"
     a, b = st.columns(2)
-    a.download_button("Unduh file draw.io", data, name, "application/xml", key="xd_dl", type="primary")
-    b.button("Pakai di Summary MPP dan Struktur vs MPP", key="xd_use", on_click=use_as_structure, args=(data, name))
+    a.download_button("Unduh file Orchart", data, name, "application/xml", key="xd_dl", type="primary")
+    b.button("Pakai di Orchart to Excel dan Struktur vs MPP", key="xd_use", on_click=use_as_structure, args=(data, name))
 
 
 def landing():
@@ -4840,7 +5049,7 @@ def dio_settings():
         st.caption("Belum ada struktur. Struktur vs MPP tampil under maintenance sampai file diunggah.")
         return
     st.caption(f"{st.session_state['dio_name']} · {len(P['boxes'])} kursi (kotak nama) di {len(P['units'])} unit jabatan · {len(S_['presence'])} MPP Id terpetakan · {len(S_['unmapped'])} kursi belum terpetakan")
-    st.caption("Halaman, level, dan arti warna mengikuti pilihan di menu Summary MPP.")
+    st.caption("Halaman, level, dan arti warna mengikuti pilihan di menu Orchart to Excel.")
     for n in P["notes"]:
         st.write("• " + n)
     if st.button("Hapus struktur organisasi", key="dio_rm"):
@@ -4883,6 +5092,22 @@ def settings_popover(meta, notes):
         st.caption("Data tidak disimpan di server. Perubahan hanya ada selama sesi ini; unduh catatan kerja di menu Ekspor.")
         if st.checkbox("Saya ingin mengganti file (catatan kerja sesi ini akan hilang)", key="chg_ok"):
             st.button("Hapus data dan mulai lagi", on_click=reset_all, type="primary")
+
+
+def nav_menu(tab_label):
+    """Baris 1: kelompok menu. Baris 2: halaman dalam kelompok yang sedang dibuka."""
+    page = st.session_state["nav"]
+    group = next(g for g, items in NAV_GROUPS.items() if page in items)
+    last = st.session_state.setdefault("nav_last", {})
+    last[group] = page
+    with st.container(horizontal=True, key="navgroups"):
+        for i, (g, items) in enumerate(NAV_GROUPS.items()):
+            st.button(g, key=f"navg_{i}", icon=NAV_ICONS[g], type="primary" if g == group else "tertiary",
+                      on_click=goto, args=(last.get(g, items[0]),))
+    with st.container(horizontal=True, key="navpages"):
+        for p in NAV_GROUPS[group]:
+            st.button(tab_label(p), key=f"navp_{PAGES.index(p)}", type="primary" if p == page else "tertiary",
+                      on_click=goto, args=(p,))
 
 
 def main():
@@ -4963,7 +5188,7 @@ def main():
         with c4:
             settings_popover(meta, notes)
         with st.container(key="navwrap"):
-            st.radio("Menu", PAGES, key="nav", horizontal=True, label_visibility="collapsed", format_func=tab_label)
+            nav_menu(tab_label)
 
     who = (st.session_state.get("by") or "").strip() or "anonim"
     page = st.session_state["nav"]
@@ -4986,9 +5211,9 @@ def main():
         page_additional(M)
     elif page == "Struktur vs MPP":
         page_struktur(M, who)
-    elif page == "Summary MPP":
+    elif page == "Orchart to Excel":
         page_summary()
-    elif page == "Excel ke Draw.io":
+    elif page == "Excel to Orchart":
         page_excel_drawio(M)
     elif page == "Pergerakan":
         page_pergerakan(M, who)
