@@ -691,7 +691,7 @@ def _dio_cells(g):
                 else:
                     pts.append(xy)
         style = cell.get("style", "")
-        cells[cid] = {"id": cid, "value": val, "style": style, "parent": cell.get("parent"), "vertex": cell.get("vertex") == "1", "edge": cell.get("edge") == "1",
+        cells[cid] = {"status": (el.get("status") or "").strip().lower(), "id": cid, "value": val, "style": style, "parent": cell.get("parent"), "vertex": cell.get("vertex") == "1", "edge": cell.get("edge") == "1",
                       "source": cell.get("source"), "target": cell.get("target"), "visible": cell.get("visible", "1") != "0", "sp": sp, "tp": tp, "pts": pts,
                       "dashed": "dashed=1" in style, "x": f("x"), "y": f("y"), "w": f("width"), "h": f("height")}
     return cells
@@ -4581,22 +4581,31 @@ def read_summary_drawio(data: bytes):
                 if bands and bands[0]["ay"] - 60 <= cy <= bands[-1]["ay"] + bands[-1]["h"] + 60:
                     b = min(bands, key=lambda b: 0 if b["ay"] <= cy <= b["ay"] + b["h"] else abs(cy - b["ay"] - b["h"] / 2))
                     level = _sum_level_name(_SUM_BAND.match(b["text"]).group(1), pos)
-                seats.append({"id": c["id"], "Level": level, "Posisi": pos, "Nama / Isi": text, "fill": c["fill"],
+                seats.append({"id": c["id"], "status": c["status"], "Level": level, "Posisi": pos, "Nama / Isi": text, "fill": c["fill"],
                               "red": _is_red(c["value"], c["style"])})
         out[page] = {"seats": seats, "bands": len(bands)}
     return out
 
 
+SUM_COLS = ["Existing", "Recommendation", "Vacant 2026", "Vacant 2027"]
+SUM_STATUS = {"existing": "Existing", "rec": "Recommendation", "vac": "Vacant 2026", "vac_existing": "Vacant 2026",
+              "vac_new": "Vacant 2027"}
+
+
 def _sum_column(seat, cat, cj_to, offer_to):
+    if seat.get("status") in SUM_STATUS:
+        return SUM_STATUS[seat["status"]]
     text = seat["Nama / Isi"].strip()
     empty = not text or bool(re.match(r"^(vacant|kosong|tbc|to be confirmed)\b", text, re.I))
     if re.search(r"\(\s*acting\s*\)", text, re.I):
-        return "Vacant"  # posisi masih dijabat sementara
+        return "Vacant 2026"  # posisi masih dijabat sementara
     if seat["red"] and not empty and not re.search(r"labou?r\s*supply", text, re.I):
         return "Recommendation"
+    vacant = "Vacant 2027" if cat == "Vacant 2027" else "Vacant 2026"
     if empty or cat.startswith("Vacant"):
-        return "Vacant"
-    return {"Confirmed Join": cj_to, "Offering": offer_to}.get(cat, "Existing")
+        return vacant
+    column = {"Confirmed Join": cj_to, "Offering": offer_to}.get(cat, "Existing")
+    return vacant if column == "Vacant" else column
 
 
 def summary_cfg(pages):
@@ -4617,8 +4626,11 @@ def summary_detail(pages, cfg):
         for x in pages[p]["seats"]:
             cat = cfg["colors"].get(x["fill"]) or _sum_color_cat(x["fill"])
             text = x["Nama / Isi"] + " " + x["Posisi"]
-            why = ("Freeze / kotak gelap" if cat == SUM_SKIP else
-                   "Outsourcing" if not cfg["os"] and re.search(r"outsourc", x["Nama / Isi"], re.I) else
+            status = x.get("status", "")
+            if status in SUM_STATUS and cat == SUM_SKIP:
+                cat = "Existing"  # status di file lebih kuat daripada warna
+            why = ("Freeze / kotak gelap" if status == "freeze" or cat == SUM_SKIP else
+                   "Outsourcing" if not cfg["os"] and (status == "outsourcing" or re.search(r"outsourc", x["Nama / Isi"], re.I)) else
                    "Labour Supply" if not cfg["ls"] and re.search(r"labou?r\s*supply|\(LS\)", text, re.I) else
                    "di luar baris level" if x["Level"] == SUM_NOLEVEL else
                    "level tidak dipilih" if x["Level"] not in cfg["levels"] else None)
@@ -4626,18 +4638,19 @@ def summary_detail(pages, cfg):
                 skipped[why] = skipped.get(why, 0) + 1
                 continue
             detail.append({"Level": x["Level"], "Posisi": x["Posisi"], "Nama / Isi": x["Nama / Isi"] or "Vacant",
-                           "Kolom": _sum_column(x, cat, cfg["cj"], cfg["of"]), "Kategori warna": cat, "Halaman": p,
+                           "Kolom": "Vacant 2026" if re.search(r"labou?r\s*supply", text, re.I) else _sum_column(x, cat, cfg["cj"], cfg["of"]),
+                           "Status file": x.get("status", ""), "Kategori warna": cat, "Halaman": p,
                            "id": x["id"], "fill": x["fill"]})
     return detail, skipped
 
 
 def summary_table(detail, levels):
-    cols = ["Existing", "Recommendation", "Vacant"]
+    cols = SUM_COLS
     rows = []
     for lv in [l for l in SUM_LEVELS if l in levels]:
         n = [sum(d["Level"] == lv and d["Kolom"] == k for d in detail) for k in cols]
         rows.append([lv, *n, sum(n)])
-    total = ["Total", *[sum(r[i] for r in rows) for i in range(1, 5)]]
+    total = ["Total", *[sum(r[i] for r in rows) for i in range(1, len(cols) + 2)]]
     return pd.DataFrame(rows + [total], columns=["Level", *cols, "Total"])
 
 
@@ -4666,8 +4679,8 @@ def parse_struktur(data, filename, dirs, color_map=None):
         text = d["Nama / Isi"]
         if re.search(r"to be confirmed|\btbc\b", text, re.I):
             status = "To be confirmed"
-        elif d["Kolom"] == "Vacant":
-            status = "Vacant 2027" if d["Kategori warna"] == "Vacant 2027" else "Vacant 2026"
+        elif d["Kolom"].startswith("Vacant"):
+            status = d["Kolom"]
         elif d["Kategori warna"] in ("Confirmed Join", "Secondment / External"):
             status = d["Kategori warna"]
         else:
@@ -4742,6 +4755,21 @@ def page_summary():
         st.caption("Tidak dihitung: " + " · ".join(f"{k} {v}" for k, v in skipped.items()))
 
     out = [{k: v for k, v in d.items() if k not in ("id", "fill")} for d in detail]
+    odd = []
+    for d in out:
+        empty = bool(re.match(r"(?i)\s*(vacant|kosong)", d["Nama / Isi"]))
+        why = ("status existing / rec tetapi tulisannya Vacant" if d["Status file"] in ("existing", "rec") and empty else
+               "status vacant tetapi berisi nama" if d["Status file"].startswith("vac") and not empty else
+               "status Vacant 2026 tetapi warna kotak 2027" if d["Status file"] in ("vac", "vac_existing") and d["Kategori warna"] == "Vacant 2027" else
+               "status vac_new tetapi warna kotak 2026" if d["Status file"] == "vac_new" and d["Kategori warna"] == "Vacant 2026" else None)
+        if why:
+            odd.append({"Masalah": why, **d})
+    if odd:
+        with st.expander(f"Status perlu dicek ({len(odd)})"):
+            st.dataframe(pd.DataFrame(odd), hide_index=True, width="stretch")
+    plain = sum(not d["Status file"] for d in out)
+    if plain:
+        st.caption(f"{plain} kotak tidak punya status di file, dibaca dari warna dan tulisannya.")
     with st.expander(f"Detail kotak yang dihitung ({len(out)})"):
         st.dataframe(pd.DataFrame(out), hide_index=True, width="stretch")
     buf = io.BytesIO()
@@ -4749,7 +4777,7 @@ def page_summary():
         df.to_excel(xw, sheet_name="Summary", index=False)
         pd.DataFrame(out).to_excel(xw, sheet_name="Detail", index=False)
         for ws in xw.book.worksheets:
-            for letter in "ABCDEF":
+            for letter in "ABCDEFGH":
                 ws.column_dimensions[letter].width = 24
             for row in ws.iter_rows():
                 for cl in row:
