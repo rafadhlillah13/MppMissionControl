@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import difflib
 import hashlib
 import html as html_lib
@@ -691,7 +692,7 @@ def _dio_cells(g):
                 else:
                     pts.append(xy)
         style = cell.get("style", "")
-        cells[cid] = {"status": (el.get("status") or "").strip().lower(), "id": cid, "value": val, "style": style, "parent": cell.get("parent"), "vertex": cell.get("vertex") == "1", "edge": cell.get("edge") == "1",
+        cells[cid] = {"status": (el.get("status") or "").strip().lower(), "plevel": (el.get("position_level") or "").strip(), "id": cid, "value": val, "style": style, "parent": cell.get("parent"), "vertex": cell.get("vertex") == "1", "edge": cell.get("edge") == "1",
                       "source": cell.get("source"), "target": cell.get("target"), "visible": cell.get("visible", "1") != "0", "sp": sp, "tp": tp, "pts": pts,
                       "dashed": "dashed=1" in style, "x": f("x"), "y": f("y"), "w": f("width"), "h": f("height")}
     return cells
@@ -3534,6 +3535,7 @@ def page_struktur(M, by=None):
             show_html(f'<p class="sub">Sumber: {esc(S["source"])}. MPP Id hasil pemetaan otomatis adalah usulan; gunakan Ganti MPP Id bila kurang tepat.</p>')
         dsel = c2.selectbox("Direktorat", ["(semua)"] + dl, key="str_dir")
         show_html(str_strip_html(M))
+    level_mode_switch("str_mode")
     checker_panel(M, dsel)
     str_summary_panel(M, dsel)
     items = [i for i in S["items"] if dsel == "(semua)" or i["dir"] == dsel]
@@ -4496,6 +4498,12 @@ def _sum_color_cat(fill):
     return cat if dist <= 45 ** 2 else "Existing"
 
 
+def _prop_level(value, pos):
+    """Properti position_level -> nama level baku; kosong bila tidak ada / tidak dikenal."""
+    m = _SUM_BAND.match(" ".join((value or "").split()))
+    return _sum_level_name(m.group(1), pos) if m else ""
+
+
 def _sum_level_name(name, pos):
     name = name.lower()
     if "coordinator" in name and "superintendent" in name:
@@ -4581,7 +4589,7 @@ def read_summary_drawio(data: bytes):
                 if bands and bands[0]["ay"] - 60 <= cy <= bands[-1]["ay"] + bands[-1]["h"] + 60:
                     b = min(bands, key=lambda b: 0 if b["ay"] <= cy <= b["ay"] + b["h"] else abs(cy - b["ay"] - b["h"] / 2))
                     level = _sum_level_name(_SUM_BAND.match(b["text"]).group(1), pos)
-                seats.append({"id": c["id"], "status": c["status"], "Level": level, "Posisi": pos, "Nama / Isi": text, "fill": c["fill"],
+                seats.append({"id": c["id"], "status": c["status"], "plevel": _prop_level(c["plevel"] or cells.get(c["parent"], {}).get("plevel", ""), pos), "Level": level, "Posisi": pos, "Nama / Isi": text, "fill": c["fill"],
                               "red": _is_red(c["value"], c["style"])})
         out[page] = {"seats": seats, "bands": len(bands)}
     return out
@@ -4616,7 +4624,7 @@ def summary_cfg(pages):
                or [p for p in pages if pages[p]["bands"]][:1] or list(pages)[:1])
     return {"pages": [p for p in cfg.get("pages", []) if p in pages] or default, "levels": cfg.get("levels", SUM_LEVELS[1:]),
             "cj": cfg.get("cj", "Existing"), "of": cfg.get("of", "Vacant"), "ls": cfg.get("ls", False), "os": cfg.get("os", False),
-            "colors": cfg.get("colors", {})}
+            "colors": cfg.get("colors", {}), "prop": cfg.get("prop", False)}
 
 
 def summary_detail(pages, cfg):
@@ -4626,20 +4634,21 @@ def summary_detail(pages, cfg):
         for x in pages[p]["seats"]:
             cat = cfg["colors"].get(x["fill"]) or _sum_color_cat(x["fill"])
             text = x["Nama / Isi"] + " " + x["Posisi"]
+            level = (cfg.get("prop") and x.get("plevel")) or x["Level"]  # dasar level sesuai switch
             status = x.get("status", "")
             if status in SUM_STATUS and cat == SUM_SKIP:
                 cat = "Existing"  # status di file lebih kuat daripada warna
             why = ("Freeze / kotak gelap" if status == "freeze" or cat == SUM_SKIP else
                    "Outsourcing" if not cfg["os"] and (status == "outsourcing" or re.search(r"outsourc", x["Nama / Isi"], re.I)) else
                    "Labour Supply" if not cfg["ls"] and re.search(r"labou?r\s*supply|\(LS\)", text, re.I) else
-                   "di luar baris level" if x["Level"] == SUM_NOLEVEL else
-                   "level tidak dipilih" if x["Level"] not in cfg["levels"] else None)
+                   "di luar baris level" if level == SUM_NOLEVEL else
+                   "level tidak dipilih" if level not in cfg["levels"] else None)
             if why:
                 skipped[why] = skipped.get(why, 0) + 1
                 continue
-            detail.append({"Level": x["Level"], "Posisi": x["Posisi"], "Nama / Isi": x["Nama / Isi"] or "Vacant",
+            detail.append({"Level": level, "Posisi": x["Posisi"], "Nama / Isi": x["Nama / Isi"] or "Vacant",
                            "Kolom": "Vacant 2026" if re.search(r"labou?r\s*supply", text, re.I) else _sum_column(x, cat, cfg["cj"], cfg["of"]),
-                           "Status file": x.get("status", ""), "Kategori warna": cat, "Halaman": p,
+                           "Property data status": x.get("status", ""), "Property data position_level": x.get("plevel", ""), "Kategori warna": cat, "Halaman": p,
                            "id": x["id"], "fill": x["fill"]})
     return detail, skipped
 
@@ -4694,6 +4703,317 @@ def parse_struktur(data, filename, dirs, color_map=None):
     return {**P, "boxes": boxes, "units": units, "used": used, "source": f"{filename} · {', '.join(used)}"}
 
 
+def _set_level_mode(key):
+    st.session_state["sum_cfg"] = {**(st.session_state.get("sum_cfg") or {}), "prop": st.session_state[key]}
+
+
+def level_mode_switch(key):
+    """Switch bersama: level dibaca dari baris gambar (mati) atau properti position_level (nyala)."""
+    st.session_state[key] = bool((st.session_state.get("sum_cfg") or {}).get("prop", False))
+    st.toggle("Hitung level berdasarkan property data position_level", key=key, on_change=_set_level_mode, args=(key,),
+              help="Mati: level mengikuti baris tempat kotak digambar. Nyala: mengikuti property data position_level. "
+                   "Kotak tanpa property data position_level tetap memakai baris gambar.")
+    st.caption("Mode aktif: **property data position_level**" if st.session_state[key] else "Mode aktif: **baris gambar**")
+
+
+def fix_list(pages, cfg):
+    """Daftar hal yang perlu diperbaiki di Orchart: satu baris per masalah, lengkap dengan tindakannya."""
+    rows = []
+    for p in cfg["pages"]:
+        for x in pages[p]["seats"]:
+            one = {p: {"seats": [x]}}
+            test = {**cfg, "pages": [p], "levels": SUM_LEVELS}
+            detail, skipped = summary_detail(one, test)
+            outside = "di luar baris level" in skipped
+            if re.fullmatch(r"[\d\s.,+]*\d[\s]*[A-Za-z]{0,2}", x["Nama / Isi"].strip()):
+                continue  # angka rekap (mis. 72, 1V), bukan kursi
+            if not detail and not outside:
+                continue  # Freeze, Outsourcing, Labour Supply: memang tidak dihitung
+
+            text = x["Nama / Isi"].strip()
+            blank = not text or bool(re.match(r"(?i)(vacant|kosong)", text))
+            vac = "vac_new" if (cfg["colors"].get(x["fill"]) or _sum_color_cat(x["fill"])) == "Vacant 2027" else "vac"
+
+            def add(priority, kind, proof_data, proof_chart, action):
+                rows.append({"Prioritas": priority, "Jabatan": x["Posisi"], "Nama / Isi": x["Nama / Isi"] or "(kosong)",
+                             "Property data": proof_data, "Tampilan di gambar": proof_chart,
+                             "Jenis masalah": kind, "Tindakan": action, "Halaman": p, "_id": x["id"],
+                             "_row": "" if x["Level"] == SUM_NOLEVEL else x["Level"], "_vac": vac, "_red": x["red"], "_empty": blank})
+
+            shade = {"Vacant 2026": "kuning (2026)", "Vacant 2027": "merah muda (2027)"}
+            colour = shade.get(cfg["colors"].get(x["fill"]) or _sum_color_cat(x["fill"]), x["fill"] or "tanpa warna")
+            name_colour = "merah" if x["red"] else "tidak merah"
+            says = lambda key, value: f"{key} = {value or '(kosong)'}"
+
+            if outside:
+                add("1 - Tidak terhitung", "Property data position_level tidak bisa dicocokkan: kotak di luar baris level",
+                    says("position_level", x["plevel"]), "Di luar baris level",
+                    f"Pindahkan kotak ke dalam baris {x['plevel']}" if x["plevel"] else "Pindahkan kotak ke dalam salah satu baris level")
+                continue
+            row, prop, status = x["Level"], x["plevel"], x.get("status", "")
+            if prop and row != SUM_NOLEVEL and prop != row:
+                add("2 - Salah level", "Property data position_level beda dengan baris gambar",
+                    says("position_level", prop), f"Baris = {row}",
+                    f"Pindahkan kotak ke baris {prop} (baris sekarang: {row})" if cfg.get("prop") else
+                    f"Ubah property data position_level dari {prop} menjadi {row}")
+            elif not prop:
+                add("4 - Lengkapi", "Property data position_level kosong", says("position_level", prop), f"Baris = {row}",
+                    f"Tambahkan property data position_level = {row}")
+            cat = cfg["colors"].get(x["fill"]) or _sum_color_cat(x["fill"])
+            vac_status = "vac_new" if cat == "Vacant 2027" else "vac"
+            text = x["Nama / Isi"].strip()
+            empty = not text or bool(re.match(r"(?i)(vacant|kosong)", text))
+            acting = bool(re.search(r"(?i)\(\s*acting", text))
+            if not status:
+                add("4 - Lengkapi", "Property data status kosong", says("status", status), f"Isi = {text or '(kosong)'}, nama {name_colour}",
+                    "Tambahkan property data status = " + (vac_status if empty else "rec" if x["red"] else "existing"))
+            elif status in ("existing", "rec") and empty:
+                add("2 - Salah kolom", f"Property data status {status}, tetapi isi kotak Vacant", says("status", status), f"Isi = Vacant, warna {colour}",
+                    f"Ubah property data status menjadi {vac_status}, atau isi nama orangnya")
+            elif status.startswith("vac") and not empty and not acting:
+                add("2 - Salah kolom", "Property data status vacant, tetapi kotak berisi nama", says("status", status), f"Isi = {text}",
+                    "Ubah property data status menjadi existing / rec, atau ganti isinya dengan Vacant")
+            elif status in ("vac", "vac_existing") and cat == "Vacant 2027":
+                add("3 - Pastikan tahun", "Property data status 2026, tetapi warna kotak 2027", says("status", status) + " (2026)", f"Warna = {colour}",
+                    "Jika vacant 2027: ubah property data status menjadi vac_new. Jika 2026: ubah warna menjadi kuning")
+            elif status == "vac_new" and cat == "Vacant 2026":
+                add("3 - Pastikan tahun", "Property data status 2027, tetapi warna kotak 2026", says("status", status) + " (2027)", f"Warna = {colour}",
+                    "Jika vacant 2027: ubah warna menjadi merah muda. Jika 2026: ubah property data status menjadi vac")
+            elif status == "rec" and not x["red"]:
+                add("3 - Pastikan rekomendasi", "Property data status rec, tetapi nama tidak merah", says("status", status), "Nama tidak merah",
+                    "Jika rekomendasi: warnai nama merah. Jika bukan: ubah property data status menjadi existing")
+            elif status == "existing" and x["red"]:
+                add("3 - Pastikan rekomendasi", "Property data status existing, tetapi nama merah", says("status", status), "Nama merah",
+                    "Jika rekomendasi: ubah property data status menjadi rec. Jika bukan: hitamkan nama")
+    return sorted(rows, key=lambda r: (r["Prioritas"], r["Halaman"], r["Jabatan"]))
+
+
+def apply_fixes(data, names, fixes, follow_row, trust_property):
+    """Salinan file Orchart dengan temuan checker yang pasti sudah diperbaiki. Mengembalikan (bytes, jumlah)."""
+    root = ET.fromstring(data)
+    diagrams = [root] if root.tag == "mxGraphModel" else root.findall("diagram")
+    done = 0
+    for name, diagram in zip(names, diagrams):
+        todo = [f for f in fixes if f["Halaman"] == name]
+        if not todo:
+            continue
+        if diagram.tag == "diagram" and diagram.find("mxGraphModel") is None:  # halaman terkompresi
+            raw = zlib.decompress(base64.b64decode(diagram.text.strip()), -15).decode("utf-8")
+            diagram.text = None
+            diagram.append(ET.fromstring(urllib.parse.unquote(raw)))
+        parents = {child: parent for parent in diagram.iter() for child in parent}
+        found = {el.get("id"): el for el in diagram.iter() if el.tag in ("mxCell", "object", "UserObject") and el.get("id")}
+        for f in todo:
+            el = found.get(f["_id"])
+            if el is None:
+                continue
+            kind, props, fill, red = f["Jenis masalah"], {}, None, None
+            if "beda dengan baris" in kind and follow_row:
+                props["position_level"] = f["_row"]
+            elif "position_level kosong" in kind:
+                props["position_level"] = f["_row"]
+            elif "status kosong" in kind:
+                props["status"] = f["_vac"] if f["_empty"] else "rec" if f["_red"] else "existing"
+            elif "isi kotak Vacant" in kind:
+                props["status"] = f["_vac"]
+            elif "warna kotak 2027" in kind:
+                fill, props = ("#FFFF00", {}) if trust_property else (None, {"status": "vac_new"})
+            elif "warna kotak 2026" in kind:
+                fill, props = ("#FFCCCC", {}) if trust_property else (None, {"status": "vac"})
+            elif "status rec" in kind:
+                red, props = (True, {}) if trust_property else (None, {"status": "existing"})
+            elif "tetapi nama merah" in kind:
+                red, props = (False, {}) if trust_property else (None, {"status": "rec"})
+            if not props and fill is None and red is None:
+                continue  # perlu keputusan / geser kotak: dikerjakan manual
+            if el.tag == "mxCell" and props:  # bungkus jadi <object> agar bisa diberi property data
+                parent = parents[el]
+                wrap = ET.Element("object", label=el.attrib.pop("value", ""), id=el.attrib.pop("id"))
+                pos = list(parent).index(el)
+                parent.remove(el)
+                wrap.append(el)
+                parent.insert(pos, wrap)
+                el = found[f["_id"]] = wrap
+            cell = el if el.tag == "mxCell" else el.find("mxCell")
+            for key, value in props.items():
+                el.set(key, value)
+            style = cell.get("style", "")
+            if fill:
+                style = re.sub(r"fillColor=[^;]*;?", "", style).rstrip(";") + f";fillColor={fill};"
+            if red is not None:
+                attr = "value" if el.tag == "mxCell" else "label"
+                label = re.sub(r"(?<![-\w])color\s*:\s*(rgba?\([^)]*\)|[^;\"']+);?", "", el.get(attr, ""))
+                el.set(attr, re.sub(r"\scolor=(\"[^\"]*\"|'[^']*')", "", label))
+                style = re.sub(r"fontColor=[^;]*;?", "", style).rstrip(";") + f";fontColor={'#FF0000' if red else '#000000'};"
+            cell.set("style", style)
+            done += 1
+    return ET.tostring(root, encoding="utf-8"), done
+
+
+def level_pages(pages):
+    """Halaman yang benar-benar punya baris level: sebagian besar kotaknya berada di dalam baris."""
+    return [p for p, v in pages.items() if v["bands"] and v["seats"]
+            and 2 * sum(x["Level"] != SUM_NOLEVEL for x in v["seats"]) > len(v["seats"])]
+
+
+def update_manpower(data, names, pages, cfg):
+    """Tulis ulang tabel "Man Power" dan catatan "Tidak dihitung" di dalam file Orchart.
+    Mengembalikan (bytes, ringkasan per halaman)."""
+    root = ET.fromstring(data)
+    diagrams = [root] if root.tag == "mxGraphModel" else root.findall("diagram")
+    report = []
+    heads = {"existing": 0, "rekomendasi": 1, "recommendation": 1, "vacant": 2, "vacant 2026": 2,
+             "new vacant": 3, "vacant 2027": 3, "total": 4}
+    for name, diagram in zip(names, diagrams):
+        if name not in level_pages(pages):
+            continue
+        cells = _dio_cells(diagram)
+
+        def pos(c, depth=0):
+            p = cells.get(c["parent"])
+            if p is None or depth > 40:
+                return c["x"], c["y"]
+            x, y = pos(p, depth + 1)
+            return x + c["x"], y + c["y"]
+
+        items = [(pos(c), " ".join(_dio_text(c["value"])), c) for c in cells.values() if c["vertex"]]
+        titles = [p for p, text, _ in items if text.lower() == "man power"]
+        if not titles:
+            continue
+        detail, skipped = summary_detail(pages, {**cfg, "pages": [name], "prop": True})
+        values = {}
+        for lv in SUM_LEVELS:
+            n = [sum(d["Level"] == lv and d["Kolom"] == k for d in detail) for k in SUM_COLS]
+            values[lv] = n + [sum(n)] if lv in cfg["levels"] else ["-"] * 5 if lv != SUM_LEVELS[0] else [0] * 5
+        total = [sum(v[i] for v in values.values() if v[i] != "-") for i in range(5)]
+        parents = {child: parent for parent in diagram.iter() for child in parent}
+        found = {el.get("id"): el for el in diagram.iter() if el.tag in ("mxCell", "object", "UserObject") and el.get("id")}
+
+        def write(cell, text):
+            el = found[cell["id"]]
+            el.set("value" if el.tag == "mxCell" else "label", str(text))
+
+        def clone(cell, suffix, dx):
+            el = found[cell["id"]]
+            new = copy.deepcopy(el)
+            new.set("id", cell["id"] + suffix)
+            geo = new.find(".//mxGeometry")
+            geo.set("x", str(float(geo.get("x", 0)) + dx))
+            parents[el].append(new)
+            parents[new] = parents[el]
+            found[new.get("id")] = new
+            return {**cell, "id": new.get("id"), "x": cell["x"] + dx}
+
+        def shift(cell, dx):
+            geo = found[cell["id"]].find(".//mxGeometry")
+            geo.set("x", str(float(geo.get("x", 0)) + dx))
+
+        for tx, ty in titles:
+            below = [(p, text, c) for p, text, c in items if ty < p[1] < ty + 500 and p[0] >= tx - 40]
+            head = next((p for p, text, _ in below if text.lower() == "level"), None)
+            if head is None:
+                continue
+            cols = {heads[text.lower()]: (p[0], c) for p, text, c in below if abs(p[1] - head[1]) <= 5 and text.lower() in heads}
+            if 2 not in cols or 4 not in cols:
+                continue
+            rows = []  # (tinggi baris, angka)
+            for p, text, c in below:
+                m = _SUM_BAND.match(text)
+                if m and abs(p[0] - head[0]) <= 10:
+                    rows.append((p[1], values[_sum_level_name(m.group(1), "")]))
+                elif text.lower() == "total" and abs(p[0] - head[0]) <= 10:
+                    rows.append((p[1], total))
+
+            def at(y, x):
+                return next((c for p, _, c in below if abs(p[1] - y) <= 5 and abs(p[0] - x) <= 20), None)
+
+            write(cols[2][1], "Vacant 2026")
+            if 3 in cols:
+                write(cols[3][1], "Vacant 2027")
+            else:  # tabel lama hanya punya satu kolom Vacant: sisipkan Vacant 2027 sebelum Total
+                x_total, head_total = cols[4]
+                width = head_total["w"] or 90
+                for y in [head[1]] + [y for y, _ in rows]:
+                    cell = at(y, x_total)
+                    if cell is None:
+                        continue
+                    added = clone(cell, "-v27", 0)
+                    shift(cell, width)
+                    if y == head[1]:
+                        write(added, "Vacant 2027")
+                        cols[3] = (x_total, added)
+                    else:
+                        below.append(((x_total, y), "", added))
+                    below.remove(next(b for b in below if b[2] is cell))
+                    below.append(((x_total + width, y), "", cell))
+                cols[4] = (x_total + width, head_total)
+            for y, nums in rows:
+                for i, value in enumerate(nums):
+                    cell = at(y, cols[i][0]) if i in cols else None
+                    if cell is not None:
+                        write(cell, value)
+        note = (f"- Man Power: Tidak dihitung: Freeze {skipped.get('Freeze / kotak gelap', 0)}, "
+                f"Outsourcing {skipped.get('Outsourcing', 0)}, Labour Supply {skipped.get('Labour Supply', 0)}.")
+        for _, text, c in items:
+            if "Man Power: Tidak dihitung" in text:
+                el = found[c["id"]]
+                el.set("value" if el.tag == "mxCell" else "label", note)
+        report.append({"Halaman": name, **dict(zip(SUM_COLS + ["Total"], total))})
+    return ET.tostring(root, encoding="utf-8"), report
+
+
+def fixed_summary_panel(data, pages, cfg, fixes):
+    st.markdown("#### Summary setelah diperbaiki")
+    a, b = st.columns(2)
+    level = a.radio("Jika level berbeda", ["Samakan property data position_level dengan baris gambar",
+                                           "Property data position_level yang benar"], index=1 if cfg["prop"] else 0, key=f"af_lv_{cfg['prop']}")
+    colour = b.radio("Jika warna berbeda dengan property data", ["Property data yang benar (warna disesuaikan)",
+                                                                  "Warna yang benar (property data disesuaikan)"], key="af_col")
+    follow_row = level.startswith("Samakan")
+    everything = st.checkbox("Perbaiki semua halaman di file (termasuk versi draft)", value=True, key="af_all")
+    if everything:
+        fixes = fix_list(pages, {**cfg, "pages": level_pages(pages)})
+    fixed, done = apply_fixes(data, list(pages), fixes, follow_row, colour.startswith("Property"))
+    after_pages = read_summary_drawio(fixed)
+    after_cfg = {**cfg, "prop": True}  # hasil akhir dihitung dari property data
+    detail, _ = summary_detail(after_pages, after_cfg)
+    after = summary_table(detail, cfg["levels"])
+    show_summary_table(after)
+    left = fix_list(after_pages, {**cfg, "prop": not follow_row,
+                                  "pages": level_pages(after_pages) if everything else cfg["pages"]})
+    fixed, report = update_manpower(fixed, list(pages), after_pages, cfg)
+    if report:
+        with st.expander(f"Angka tabel Man Power di dalam file unduhan ({len(report)} halaman)", expanded=True):
+            st.dataframe(pd.DataFrame(report), hide_index=True, width="stretch")
+    st.caption(f"Dihitung dari property data status dan position_level. {done} temuan diperbaiki otomatis, "
+               f"{len(left)} masih perlu dikerjakan manual.")
+    if left:
+        with st.expander(f"Sisa yang perlu dikerjakan manual ({len(left)})"):
+            st.dataframe(pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_") and k != "Prioritas"} for r in left]),
+                         hide_index=True, width="stretch")
+    name = st.session_state.get("dio_name", "orchart").rsplit(".", 1)[0]
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        after.to_excel(xw, sheet_name="Summary", index=False)
+        pd.DataFrame(report, columns=["Halaman", *SUM_COLS, "Total"]).to_excel(xw, sheet_name="Per Halaman", index=False)
+        pd.DataFrame([{k: v for k, v in d.items() if k not in ("id", "fill")} for d in detail]).to_excel(
+            xw, sheet_name="Detail", index=False)
+        pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_") and k != "Prioritas"} for r in left]).to_excel(
+            xw, sheet_name="Sisa Manual", index=False)
+        for ws in xw.book.worksheets:
+            for n in range(1, ws.max_column + 1):
+                ws.column_dimensions[ws.cell(1, n).column_letter].width = 26
+            for row in ws.iter_rows():
+                for cell in row:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"  # nama berawalan "=" tidak dianggap rumus
+    with st.container(horizontal=True):
+        st.download_button("Unduh Orchart yang sudah diperbaiki", fixed, f"{name}_diperbaiki.drawio", "application/xml",
+                           key="af_dl", type="primary")
+        st.download_button("Unduh Excel summary yang sudah diperbaiki", buf.getvalue(), f"{name}_summary_diperbaiki.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="af_xlsx", type="primary")
+
+
 def page_summary():
     st.subheader("Orchart to Excel")
     data = st.session_state.get("dio_bytes")
@@ -4719,6 +5039,7 @@ def page_summary():
         st.session_state.setdefault(k, cfg[name])
     st.multiselect("Halaman yang dihitung", list(pages), key=keys["pages"])
     st.caption("Tiap halaman draw.io adalah satu versi struktur. Jangan pilih dua versi dari struktur yang sama agar tidak terhitung ganda.")
+    level_mode_switch("sum_mode")
     st.multiselect("Level yang dihitung", SUM_LEVELS[1:], key="sum_lv")
     a, b, c = st.columns(3)
     a.selectbox("Confirmed Join masuk ke", ["Existing", "Vacant"], key="sum_cj")
@@ -4726,6 +5047,7 @@ def page_summary():
     c.checkbox("Hitung kotak Labour Supply", key="sum_ls")
     c.checkbox("Hitung kotak Outsourcing", key="sum_os")
     new = {name: st.session_state[k] for name, k in keys.items()}
+    new["prop"] = st.session_state["sum_mode"]
     seats = [x for p in new["pages"] for x in pages[p]["seats"]]
     if not seats:
         st.warning("Pilih minimal satu halaman yang berisi kotak jabatan + nama.")
@@ -4750,31 +5072,45 @@ def page_summary():
 
     detail, skipped = summary_detail(pages, new)
     df = summary_table(detail, new["levels"])
+    st.markdown(f"**Hasil hitung: property data status + {'property data position_level' if new['prop'] else 'baris gambar'}**")
     show_summary_table(df)
     if skipped:
         st.caption("Tidak dihitung: " + " · ".join(f"{k} {v}" for k, v in skipped.items()))
 
+    base = {**new, "prop": False}
+    df_row = summary_table(summary_detail(pages, base)[0], new["levels"])
+    df_prop = summary_table(summary_detail(pages, {**new, "prop": True})[0], new["levels"])
+    fixes = fix_list(pages, new)
+    st.markdown("#### Yang perlu diperbaiki")
+    if not fixes:
+        st.success("Tidak ada yang perlu diperbaiki.")
+    else:
+        todo = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} for r in fixes])
+        st.caption(f"{len(todo)} perbaikan di file Orchart. Kerjakan dari prioritas 1, lalu unggah ulang filenya.")
+        st.dataframe(todo.groupby(["Prioritas", "Jenis masalah"]).size().reset_index(name="Jumlah kotak"),
+                     hide_index=True, width="stretch")
+        a, b = st.columns(2)
+        kind = a.selectbox("Jenis masalah", ["(semua)"] + sorted(todo["Jenis masalah"].unique()), key="fix_kind")
+        where = b.selectbox("Halaman", ["(semua)"] + sorted(todo["Halaman"].unique()), key="fix_page")
+        view = todo[((kind == "(semua)") | (todo["Jenis masalah"] == kind)) & ((where == "(semua)") | (todo["Halaman"] == where))]
+        st.dataframe(view.drop(columns="Prioritas"),
+                     hide_index=True, width="stretch", column_config={"Jenis masalah": st.column_config.TextColumn(width="large"),
+                                    "Tindakan": st.column_config.TextColumn(width="large")})
+    with st.expander("Perbandingan jumlah: baris gambar vs property data position_level"):
+        both = df_row[["Level", "Total"]].rename(columns={"Total": "Baris gambar"})
+        both["position_level"] = df_prop["Total"]
+        both["Selisih"] = both["position_level"] - both["Baris gambar"]
+        show_summary_table(both)
+
     out = [{k: v for k, v in d.items() if k not in ("id", "fill")} for d in detail]
-    odd = []
-    for d in out:
-        empty = bool(re.match(r"(?i)\s*(vacant|kosong)", d["Nama / Isi"]))
-        why = ("status existing / rec tetapi tulisannya Vacant" if d["Status file"] in ("existing", "rec") and empty else
-               "status vacant tetapi berisi nama" if d["Status file"].startswith("vac") and not empty else
-               "status Vacant 2026 tetapi warna kotak 2027" if d["Status file"] in ("vac", "vac_existing") and d["Kategori warna"] == "Vacant 2027" else
-               "status vac_new tetapi warna kotak 2026" if d["Status file"] == "vac_new" and d["Kategori warna"] == "Vacant 2026" else None)
-        if why:
-            odd.append({"Masalah": why, **d})
-    if odd:
-        with st.expander(f"Status perlu dicek ({len(odd)})"):
-            st.dataframe(pd.DataFrame(odd), hide_index=True, width="stretch")
-    plain = sum(not d["Status file"] for d in out)
-    if plain:
-        st.caption(f"{plain} kotak tidak punya status di file, dibaca dari warna dan tulisannya.")
     with st.expander(f"Detail kotak yang dihitung ({len(out)})"):
         st.dataframe(pd.DataFrame(out), hide_index=True, width="stretch")
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         df.to_excel(xw, sheet_name="Summary", index=False)
+        df_row.to_excel(xw, sheet_name="Baris gambar", index=False)
+        df_prop.to_excel(xw, sheet_name="position_level", index=False)
+        pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} for r in fixes]).to_excel(xw, sheet_name="Perlu diperbaiki", index=False)
         pd.DataFrame(out).to_excel(xw, sheet_name="Detail", index=False)
         for ws in xw.book.worksheets:
             for letter in "ABCDEFGH":
@@ -4784,6 +5120,7 @@ def page_summary():
                     if isinstance(cl.value, str):
                         cl.data_type = "s"  # nama berawalan "=" tidak dianggap rumus
     st.download_button("Unduh Excel", buf.getvalue(), "Summary_MPP.xlsx", key="sum_dl")
+    fixed_summary_panel(data, pages, new, fixes)
 
 
 # --- Excel MPP -> draw.io (kebalikan dari Orchart to Excel) ------------------------
@@ -4854,10 +5191,19 @@ def excel_to_drawio(M, month, kinds, dirs, sec=("TPR",), budget=False):
         ET.SubElement(xml, "mxCell", id="1", parent="0")
         count = [1]
 
-        def box(text, x, y, w, h, fill, extra=""):
+        def obj(text, x, y, w, h, parent, style, **props):
+            """<object> dengan properti, sama seperti format Orchart yang diunggah."""
             count[0] += 1
             cid = f"c{len(root)}-{count[0]}"
-            c = ET.SubElement(xml, "mxCell", id=cid, value=html_lib.escape(text, quote=False), vertex="1", parent="1",
+            o = ET.SubElement(xml, "object", label=html_lib.escape(text, quote=False), id=cid, **props)
+            c = ET.SubElement(o, "mxCell", vertex="1", parent=parent, style=f"rounded=0;html=1;{style}")
+            ET.SubElement(c, "mxGeometry", x=str(x), y=str(y), width=str(w), height=str(h), attrib={"as": "geometry"})
+            return cid
+
+        def box(text, x, y, w, h, fill, extra="", parent="1"):
+            count[0] += 1
+            cid = f"c{len(root)}-{count[0]}"
+            c = ET.SubElement(xml, "mxCell", id=cid, value=html_lib.escape(text, quote=False), vertex="1", parent=parent,
                               style=f"rounded=0;html=1;whiteSpace=wrap;fillColor={fill};strokeColor=#000000;{extra}")
             ET.SubElement(c, "mxGeometry", x=str(x), y=str(y), width=str(w), height=str(h), attrib={"as": "geometry"})
             return cid
@@ -4912,11 +5258,18 @@ def excel_to_drawio(M, month, kinds, dirs, sec=("TPR",), budget=False):
 
         for u in units:
             u["y"] = y = tops[u["level"]] + 20
-            u["id"] = box(u["pos"], u["x"], y, 190, u["th"], "#C0E6F5", "fontStyle=1;fontSize=11;")
+            label = SUM_LEVELS[u["level"]]
+            group = obj("", u["x"], y, 190, u["th"] + sum(u["nh"]), "1", "container=1;collapsible=0;recursiveResize=0;fillColor=none;strokeColor=none;",
+                        position_level=label, headcount=str(len(u["seats"])))
+            u["id"] = box(u["pos"], 0, 0, 190, u["th"], "#C0E6F5", "fontStyle=1;fontSize=11;", group)
             y += u["th"]
             for (name, fill, red), h in zip(u["seats"], u["nh"]):
-                u["last"] = box(name, u["x"], y, 190, h, fill, "fontSize=11;" +
-                    ("fontColor=#FF0000;" if red else "fontColor=#FFFFFF;" if fill in ("#666666", "#A0522D") else ""))
+                low = name.lower()
+                status = ("freeze" if fill == "#666666" else "rec" if low == "labor supply" else "outsourcing" if low == "outsourcing" else
+                          "vac_new" if name == "Vacant" and fill == "#FFCCCC" else "vac" if name == "Vacant" or "(acting)" in low else "existing")
+                u["last"] = obj(name, 0, y - u["y"], 190, h, group, f"fillColor={fill};strokeColor=#000000;whiteSpace=wrap;fontSize=11;" +
+                                ("fontColor=#FF0000;" if red else "fontColor=#FFFFFF;" if fill in ("#666666", "#A0522D") else ""),
+                                status=status, position_level=label)
                 y += h
             u["bottom"] = y
 
